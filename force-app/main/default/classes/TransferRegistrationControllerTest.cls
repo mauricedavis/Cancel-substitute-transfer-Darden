@@ -196,6 +196,49 @@ private class TransferRegistrationControllerTest {
     }
 
     /**
+     * Transfer catalog: Credits product for original-opp transfer line, LEAD program-fee product +
+     * EE Program links so different-program transfers resolve the correct PricebookEntry.
+     */
+    private static void insertTransferCatalog() {
+        insertCancellationProducts();
+
+        Id stdPricebookId = Test.getStandardPricebookId();
+        Id eeRecordTypeId = Schema.SObjectType.Product2.getRecordTypeInfosByName()
+            .get('EE Programs').getRecordTypeId();
+
+        Product2 leadFeeProduct = new Product2(
+            Name = 'LEAD Program Fee',
+            Family = 'Program Fee',
+            IsActive = true,
+            RecordTypeId = eeRecordTypeId
+        );
+        insert leadFeeProduct;
+        insert new PricebookEntry(
+            Pricebook2Id = stdPricebookId,
+            Product2Id = leadFeeProduct.Id,
+            UnitPrice = 12500,
+            IsActive = true
+        );
+
+        if (!Schema.sObjectType.EE_Program__c.isCreateable()) {
+            return;
+        }
+
+        Product2 wilProduct = [SELECT Id FROM Product2 WHERE Name = 'WIL Program Fee' LIMIT 1];
+
+        EE_Program__c eeWil = new EE_Program__c(Name = 'WIL EE Test', Product__c = wilProduct.Id);
+        EE_Program__c eeLead = new EE_Program__c(Name = 'LEAD EE Test', Product__c = leadFeeProduct.Id);
+        insert new List<EE_Program__c>{ eeWil, eeLead };
+
+        evt__Special_Event__c wilEvent = [SELECT Id FROM evt__Special_Event__c WHERE Name = 'WIL 2026' LIMIT 1];
+        wilEvent.EE_Program__c = eeWil.Id;
+        evt__Special_Event__c leadEvent = [SELECT Id FROM evt__Special_Event__c WHERE Name = 'LEAD 2026' LIMIT 1];
+        leadEvent.EE_Program__c = eeLead.Id;
+        leadEvent.Open_Online_Program_Price__c = 12500;
+        update new List<evt__Special_Event__c>{ wilEvent, leadEvent };
+    }
+
+    /**
      * Best-effort DLRS bypass for tests to avoid hitting SOQL 101
      * from rollup automation. Uses dynamic SOQL so it works across
      * orgs using either the legacy custom object or the newer
@@ -269,6 +312,7 @@ private class TransferRegistrationControllerTest {
     @IsTest
     static void testExecuteTransferDifferentProgramWithFee() {
         bypassAllDlrsRollups();
+        insertTransferCatalog();
 
         TestContext ctx = loadContext();     // ~4 SOQL
         Id attId = insertAttendee(ctx);      // ~80 SOQL (pre-test budget)
@@ -296,6 +340,7 @@ private class TransferRegistrationControllerTest {
     @IsTest
     static void testExecuteTransferSameProgramNoFee() {
         bypassAllDlrsRollups();
+        insertTransferCatalog();
 
         TestContext ctx = loadContext();
         Id attId = insertAttendee(ctx);
@@ -322,6 +367,7 @@ private class TransferRegistrationControllerTest {
     @IsTest
     static void testExecuteTransferWithRefund() {
         bypassAllDlrsRollups();
+        insertTransferCatalog();
 
         TestContext ctx = loadContext();
         Id attId = insertAttendee(ctx);
@@ -775,6 +821,7 @@ private class TransferRegistrationControllerTest {
     @IsTest
     static void testExecuteTransferCreditNetsOriginalDiscount() {
         bypassAllDlrsRollups();
+        insertTransferCatalog();
 
         TestContext ctx = loadContext();
         Id attId = insertAttendee(ctx);
@@ -814,15 +861,135 @@ private class TransferRegistrationControllerTest {
         String err = result.errorMessage == null ? '' : result.errorMessage;
         System.assertEquals(true, result.success, 'Transfer should succeed: ' + err);
 
+        PricebookEntry transferCreditPbe = [
+            SELECT Id FROM PricebookEntry WHERE Product2.Name = 'Cancelation Credit' LIMIT 1
+        ];
+
         OpportunityLineItem creditLine = [
-            SELECT UnitPrice, Internal_Comments__c, PricebookEntryId
+            SELECT UnitPrice, Description, PricebookEntryId, PricebookEntry.Product2.Family
             FROM OpportunityLineItem
             WHERE OpportunityId = :ctx.originalOppId
               AND Reverse_Product_Line_Item__c = true
-              AND Internal_Comments__c = 'Transfer credit - offsets net original registration (program fee less discounts)'
             LIMIT 1
         ];
         System.assertEquals(-expectedNet, creditLine.UnitPrice, 'Credit should be negative net registration, not negative gross fee');
+        System.assertEquals(transferCreditPbe.Id, creditLine.PricebookEntryId, 'Transfer credit should use Credits-family PBE');
+        System.assert(creditLine.Description != null && creditLine.Description.startsWith('Program Transfer Delta'),
+            'Transfer credit should have Program Transfer Delta description');
+    }
+
+    /**
+     * Partial payment: moved open balance payment should equal new net registration minus completed paid.
+     */
+    @IsTest
+    static void testExecuteTransfer_PartialPayment_RebalancesUnpaidAmount() {
+        bypassAllDlrsRollups();
+        insertTransferCatalog();
+
+        TestContext ctx = loadContext();
+        Id attId = insertAttendee(ctx);
+
+        Decimal completedPaid = 2400;
+        Decimal newFee = 7500;
+        Decimal discountAmt = 1500;
+        Decimal expectedNet = newFee - discountAmt;
+        Decimal expectedOpen = expectedNet - completedPaid;
+
+        Opportunity oppToUpdate = [
+            SELECT Id, Total_Paid__c, Payment_Status__c
+            FROM Opportunity
+            WHERE Id = :ctx.originalOppId
+            LIMIT 1
+        ];
+        oppToUpdate.Total_Paid__c = completedPaid;
+        oppToUpdate.Payment_Status__c = 'Partial Payment';
+        update oppToUpdate;
+
+        insert new pymt__PaymentX__c(
+            pymt__Opportunity__c = ctx.originalOppId,
+            pymt__Amount__c = completedPaid,
+            pymt__Status__c = 'Completed',
+            pymt__Date__c = Date.today().addDays(-10)
+        );
+        insert new pymt__PaymentX__c(
+            pymt__Opportunity__c = ctx.originalOppId,
+            pymt__Amount__c = 9000,
+            pymt__Status__c = 'In Process',
+            pymt__Date__c = Date.today().addDays(30)
+        );
+
+        TransferRegistrationController.TransferRequest request = new TransferRegistrationController.TransferRequest();
+        request.attendeeId = attId;
+        request.originalOppId = ctx.originalOppId;
+        request.newSpecialEventId = ctx.newProgramId;
+        request.applyTransferFee = false;
+        request.settlementType = '';
+        request.applyDiscount = true;
+        request.discountCode = 'Early Bird Discount';
+        request.discountAmount = discountAmt;
+        request.sameProgramTransfer = false;
+        request.newProgramFeeAmount = newFee;
+        request.regChangeComments = 'Partial payment rebalance test';
+
+        Test.startTest();
+        TransferRegistrationController.TransferResult result =
+            TransferRegistrationController.executeTransfer(request);
+        Test.stopTest();
+
+        System.assertEquals(true, result.success, 'Transfer should succeed: ' + result.errorMessage);
+
+        pymt__PaymentX__c openPayment = [
+            SELECT pymt__Amount__c
+            FROM pymt__PaymentX__c
+            WHERE pymt__Opportunity__c = :result.newOpportunityId
+              AND pymt__Status__c != 'Completed'
+            LIMIT 1
+        ];
+        System.assertEquals(
+            expectedOpen,
+            openPayment.pymt__Amount__c,
+            'Open payment should be new net registration minus completed paid'
+        );
+    }
+
+    @IsTest
+    static void testExecuteTransfer_NewOppUsesTargetProgramFeePbe() {
+        bypassAllDlrsRollups();
+        insertTransferCatalog();
+
+        TestContext ctx = loadContext();
+        Id attId = insertAttendee(ctx);
+
+        TransferRegistrationController.TransferRequest request = new TransferRegistrationController.TransferRequest();
+        request.attendeeId = attId;
+        request.originalOppId = ctx.originalOppId;
+        request.newSpecialEventId = ctx.newProgramId;
+        request.applyTransferFee = false;
+        request.settlementType = '';
+        request.applyDiscount = false;
+        request.sameProgramTransfer = false;
+        request.newProgramFeeAmount = 12500;
+        request.regChangeComments = 'New opp PBE test';
+
+        Test.startTest();
+        TransferRegistrationController.TransferResult result =
+            TransferRegistrationController.executeTransfer(request);
+        Test.stopTest();
+
+        System.assertEquals(true, result.success, 'Transfer should succeed: ' + result.errorMessage);
+
+        PricebookEntry leadPbe = [
+            SELECT Id FROM PricebookEntry WHERE Product2.Name = 'LEAD Program Fee' LIMIT 1
+        ];
+        OpportunityLineItem feeLine = [
+            SELECT PricebookEntryId, Description
+            FROM OpportunityLineItem
+            WHERE OpportunityId = :result.newOpportunityId
+              AND Product_Family__c = 'Program Fee'
+            LIMIT 1
+        ];
+        System.assertEquals(leadPbe.Id, feeLine.PricebookEntryId, 'New opp fee line should use target program product');
+        System.assertEquals('LEAD 2026', feeLine.Description, 'Program fee line should have target program description');
     }
 
     /**
@@ -831,6 +998,7 @@ private class TransferRegistrationControllerTest {
     @IsTest
     static void testExecuteTransferWithDiscountCode() {
         bypassAllDlrsRollups();
+        insertTransferCatalog();
 
         TestContext ctx = loadContext();
         Id attId = insertAttendee(ctx);
