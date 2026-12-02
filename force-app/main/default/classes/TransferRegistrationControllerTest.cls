@@ -234,7 +234,6 @@ private class TransferRegistrationControllerTest {
         wilEvent.EE_Program__c = eeWil.Id;
         evt__Special_Event__c leadEvent = [SELECT Id FROM evt__Special_Event__c WHERE Name = 'LEAD 2026' LIMIT 1];
         leadEvent.EE_Program__c = eeLead.Id;
-        leadEvent.Open_Online_Program_Price__c = 12500;
         update new List<evt__Special_Event__c>{ wilEvent, leadEvent };
     }
 
