@@ -259,17 +259,20 @@ public with sharing class TransferRegistrationController {
             : details.program.Expected_Program_Fee__c;
 
         if (pricebook2Id != null && details.program.EE_Program__c != null) {
-            List<PricebookEntry> programFeePBEs = [
-                SELECT Id, Product2Id, Product2.Name, Product2.Family,
-                       UnitPrice, Pricebook2Id, IsActive
-                FROM PricebookEntry
-                WHERE Pricebook2Id = :pricebook2Id
-                  AND Product2.Family = 'Program Fee'
-                  AND IsActive = true
-                LIMIT 10
+            List<EE_Program__c> eeRows = [
+                SELECT Product__c
+                FROM EE_Program__c
+                WHERE Id = :details.program.EE_Program__c
+                LIMIT 1
             ];
-            if (!programFeePBEs.isEmpty()) {
-                details.programFeePBE = programFeePBEs[0];
+            if (!eeRows.isEmpty() && eeRows[0].Product__c != null) {
+                PricebookEntry resolved = resolveProgramFeePbeForProduct(
+                    pricebook2Id,
+                    eeRows[0].Product__c
+                );
+                if (resolved != null) {
+                    details.programFeePBE = resolved;
+                }
             }
         }
 
@@ -419,7 +422,8 @@ public with sharing class TransferRegistrationController {
                        StageName, Pricebook2Id, RecordTypeId,
                        Registration_Change_Type__c, Registration_Type__c,
                        Registration_Date__c, CloseDate,
-                       EE_Program__c, Special_Event__c,
+                       EE_Program__c, EE_Program__r.Name,
+                       Special_Event__c,
                        Program_Code__c, Program_Acronym__c, Program_Name__c,
                        Billing_Contact__c, Invoice__c,
                        Reg_Change_Comments__c, Reg_Change_Date__c,
@@ -502,6 +506,7 @@ public with sharing class TransferRegistrationController {
                       AND (Product2.Family = 'Program Fee'
                            OR Product2.Family = 'Discount'
                            OR Product2.Family = 'Discounts'
+                           OR Product2.Family = 'Credits'
                            OR Product2.Name = 'Transfer Fee')
                 ];
                 for (PricebookEntry pbe : allPBEs) {
@@ -515,14 +520,21 @@ public with sharing class TransferRegistrationController {
                         if (pbe.Product2.Name != null) {
                             pbeByDiscountCode.put(pbe.Product2.Name.toUpperCase().trim(), pbe);
                         }
+                    } else if (pbe.Product2.Family == 'Credits' && pbe.Product2.Name != null) {
+                        pbeByKey.put(pbe.Product2.Name, pbe);
                     } else if (pbe.Product2.Family == 'Program Fee') {
-                        pbeByKey.put('ProgramFee', pbe);
-                        // Check if this is the PBE for the new program's product
                         if (newProgramProductId != null && pbe.Product2Id == newProgramProductId) {
                             newProgramPBE = pbe;
                         }
                     }
                 }
+            }
+
+            if (newProgramPBE == null && newProgramProductId != null && originalOpp.Pricebook2Id != null) {
+                newProgramPBE = resolveProgramFeePbeForProduct(
+                    originalOpp.Pricebook2Id,
+                    newProgramProductId
+                );
             }
 
             // ── QUERY 6: ALL payments in one query ─────────────────
@@ -557,13 +569,27 @@ public with sharing class TransferRegistrationController {
             // 1. Credit line item to offset net original registration (not gross program fee alone)
             List<OpportunityLineItem> olisToInsert = new List<OpportunityLineItem>();
 
-            if (netOriginalRegistration > 0 && !originalProgramFees.isEmpty()) {
+            if (netOriginalRegistration > 0) {
+                PricebookEntry transferCreditPbe = resolveTransferCreditPbe(pbeByKey);
+                if (transferCreditPbe == null) {
+                    throw new AuraHandledException(
+                        'The transfer credit product (e.g. Cancelation Credit or Program Transfer) could not be found in this Opportunity\'s pricebook. Please contact your Salesforce admin.'
+                    );
+                }
+                String fromProgramLabel = originalOpp.Program_Name__c;
+                if (String.isBlank(fromProgramLabel) && originalOpp.EE_Program__r != null) {
+                    fromProgramLabel = originalOpp.EE_Program__r.Name;
+                }
                 OpportunityLineItem creditOLI = new OpportunityLineItem();
                 creditOLI.OpportunityId = originalOpp.Id;
-                creditOLI.PricebookEntryId = originalProgramFees[0].PricebookEntryId;
+                creditOLI.PricebookEntryId = transferCreditPbe.Id;
                 creditOLI.Quantity = 1;
                 creditOLI.UnitPrice = -netOriginalRegistration;
                 creditOLI.Reverse_Product_Line_Item__c = true;
+                creditOLI.Description = buildProgramTransferDeltaDescription(
+                    fromProgramLabel,
+                    newProgram.Name
+                );
                 creditOLI.Internal_Comments__c = 'Transfer credit - offsets net original registration (program fee less discounts)';
                 olisToInsert.add(creditOLI);
             }
@@ -579,6 +605,7 @@ public with sharing class TransferRegistrationController {
                 transferFeeOLI.UnitPrice = (request.transferFeeAmount != null && request.transferFeeAmount > 0)
                     ? request.transferFeeAmount
                     : transferFeePBE.UnitPrice;
+                transferFeeOLI.Description = 'Transfer fee applied';
                 transferFeeOLI.Internal_Comments__c = 'Transfer fee applied';
                 olisToInsert.add(transferFeeOLI);
             }
@@ -676,28 +703,25 @@ public with sharing class TransferRegistrationController {
             if (request.newProgramFeeAmount != null && request.newProgramFeeAmount > 0) {
                 PricebookEntry newProgramFeePBE;
                 if (request.sameProgramTransfer && !originalProgramFees.isEmpty()) {
-                    // Same program - reuse the original PBE
                     newProgramFeePBE = new PricebookEntry(Id = originalProgramFees[0].PricebookEntryId);
-                } else if (newProgramPBE != null) {
-                    // Different program - use the PBE matching the new program's Product
+                } else {
+                    if (newProgramPBE == null) {
+                        throw new AuraHandledException(
+                            'The target program does not have an active program-fee product in this Opportunity\'s pricebook. Link the EE Program to a Product and add a Pricebook Entry, then retry the transfer.'
+                        );
+                    }
                     newProgramFeePBE = newProgramPBE;
-                } else if (pbeByKey.containsKey('ProgramFee')) {
-                    // Fallback to generic Program Fee PBE
-                    newProgramFeePBE = pbeByKey.get('ProgramFee');
                 }
 
-                if (newProgramFeePBE != null) {
-                    OpportunityLineItem newProgramFeeOLI = new OpportunityLineItem();
-                    newProgramFeeOLI.OpportunityId = newOpp.Id;
-                    newProgramFeeOLI.PricebookEntryId = newProgramFeePBE.Id;
-                    newProgramFeeOLI.Quantity = 1;
-                    newProgramFeeOLI.UnitPrice = request.newProgramFeeAmount;
-                    // Also set Product2Id for correct product association
-                    if (newProgramProductId != null) {
-                        newProgramFeeOLI.Product2Id = newProgramProductId;
-                    }
-                    newOppOLIs.add(newProgramFeeOLI);
-                }
+                OpportunityLineItem newProgramFeeOLI = new OpportunityLineItem();
+                newProgramFeeOLI.OpportunityId = newOpp.Id;
+                newProgramFeeOLI.PricebookEntryId = newProgramFeePBE.Id;
+                newProgramFeeOLI.Quantity = 1;
+                newProgramFeeOLI.UnitPrice = request.newProgramFeeAmount;
+                newProgramFeeOLI.Description = String.isNotBlank(newProgram.Name)
+                    ? newProgram.Name
+                    : (newProgram.Program_Acronym__c != null ? newProgram.Program_Acronym__c : 'Program Fee');
+                newOppOLIs.add(newProgramFeeOLI);
             }
 
             // 8. Apply Discount to new Opp (if applicable)
@@ -734,7 +758,9 @@ public with sharing class TransferRegistrationController {
                             }
                         }
 
-                        effectiveDiscountAmount += (origDiscount.UnitPrice != null ? Math.abs(origDiscount.UnitPrice) : 0);
+                        effectiveDiscountAmount += (discountOLI.UnitPrice != null
+                            ? Math.abs(discountOLI.UnitPrice)
+                            : 0);
                         newOppOLIs.add(discountOLI);
                     }
                 } else {
@@ -840,13 +866,7 @@ public with sharing class TransferRegistrationController {
             update newOpp;
 
             // 10. Payment Handling — DEFERRED to @future to avoid SOQL limit (Payment Master, DLRS)
-            // Calculate the new opportunity total amount
-            Decimal newOppTotal = request.newProgramFeeAmount != null ? request.newProgramFeeAmount : 0;
-            if (request.applyDiscount) {
-                Decimal discountToApply = effectiveDiscountAmount > 0 ? effectiveDiscountAmount
-                    : (request.discountAmount != null && request.discountAmount > 0 ? request.discountAmount : 0);
-                newOppTotal -= discountToApply;
-            }
+            Decimal newOppNetTotal = sumOliUnitPrices(newOppOLIs);
             
             String paymentStatus = originalOpp.Payment_Status__c;
             Boolean isStandalone = originalOpp.Has_Parent_Opportunity__c != 'Yes';
@@ -887,7 +907,7 @@ public with sharing class TransferRegistrationController {
             deferTransferPaymentUpdates(
                 paymentIdsToMove,
                 newOpp.Id,
-                newOppTotal,
+                newOppNetTotal,
                 originalOpp.Id,
                 originalOpp.Name,
                 originalOpp.Primary_Contact__c != null ? originalOpp.Primary_Contact__c : originalOpp.ContactId,
@@ -1006,10 +1026,21 @@ public with sharing class TransferRegistrationController {
                 FROM pymt__PaymentX__c
                 WHERE Id IN :paymentIdsToMove
             ];
+            Decimal completedPaid = 0;
             for (pymt__PaymentX__c pmt : payments) {
                 pmt.pymt__Opportunity__c = newOppId;
+                if (pmt.pymt__Status__c == 'Completed') {
+                    completedPaid += pmt.pymt__Amount__c != null ? pmt.pymt__Amount__c : 0;
+                }
+            }
+            Decimal netTotal = newOppTotal != null ? newOppTotal : 0;
+            Decimal remainingBalance = netTotal - completedPaid;
+            if (remainingBalance < 0) {
+                remainingBalance = 0;
+            }
+            for (pymt__PaymentX__c pmt : payments) {
                 if (pmt.pymt__Status__c != 'Completed') {
-                    pmt.pymt__Amount__c = newOppTotal;
+                    pmt.pymt__Amount__c = remainingBalance;
                 }
             }
             update payments;
@@ -1194,27 +1225,48 @@ public with sharing class TransferRegistrationController {
             List<OpportunityLineItem> olisToInsert = new List<OpportunityLineItem>();
 
             // 2a. Cancellation Fee line item (if applicable)
+            // Product must be 'Cancelation Fees' (org's actual spelling). We do NOT fall back to an
+            // arbitrary Program Fee PBE here -- that previously caused the fee to post against whatever
+            // Program Fee product SOQL happened to return first (e.g. a retired program), rather than
+            // the registrant's actual program. Fail loudly instead so it gets fixed at the source.
             if (request.applyCancellationFee && cancellationFee > 0) {
-                PricebookEntry cancelFeePBE = pbeByName.get('Cancellation Fee');
+                PricebookEntry cancelFeePBE = pbeByName.get('Cancelation Fees');
                 if (cancelFeePBE == null) {
-                    cancelFeePBE = pbeByName.get('ProgramFee');
+                    // AuraHandledException.getMessage() returns the generic "Script-thrown exception"
+                    // unless setMessage() is called explicitly -- without it, the caller (and this
+                    // catch block below) never sees the actual "Cancelation Fees" wording.
+                    AuraHandledException cancelFeeMissingEx = new AuraHandledException(
+                        'The "Cancelation Fees" product could not be found in this Opportunity\'s pricebook. Please contact your Salesforce admin before applying a cancellation fee.'
+                    );
+                    cancelFeeMissingEx.setMessage(
+                        'The "Cancelation Fees" product could not be found in this Opportunity\'s pricebook. Please contact your Salesforce admin before applying a cancellation fee.'
+                    );
+                    throw cancelFeeMissingEx;
                 }
-                if (cancelFeePBE != null) {
-                    OpportunityLineItem cancelFeeOLI = new OpportunityLineItem();
-                    cancelFeeOLI.OpportunityId = originalOpp.Id;
-                    cancelFeeOLI.PricebookEntryId = cancelFeePBE.Id;
-                    cancelFeeOLI.Quantity = 1;
-                    cancelFeeOLI.UnitPrice = cancellationFee;
-                    cancelFeeOLI.Description = 'Cancellation Fee';
-                    olisToInsert.add(cancelFeeOLI);
-                }
+                OpportunityLineItem cancelFeeOLI = new OpportunityLineItem();
+                cancelFeeOLI.OpportunityId = originalOpp.Id;
+                cancelFeeOLI.PricebookEntryId = cancelFeePBE.Id;
+                cancelFeeOLI.Quantity = 1;
+                cancelFeeOLI.UnitPrice = cancellationFee;
+                cancelFeeOLI.Description = 'Cancellation Fee';
+                olisToInsert.add(cancelFeeOLI);
             }
 
+            // A Refund or Unapplied Funds settlement (section 4 below) creates its own line for
+            // -(Amount - fee). Also creating this full -Amount credit would double-count the
+            // registration reversal (this was the root cause of Amount landing at fee - Amount
+            // instead of just fee). So: skip the full credit in that case, and instead only offset
+            // the fee itself (if any) so the settlement line's -(Amount - fee) is all that's left.
+            Boolean willSettleWithRefundOrUnapplied =
+                (originalOpp.Payment_Status__c == 'Paid' || originalOpp.Payment_Status__c == 'Partial Payment')
+                && refundAmount > 0
+                && (request.settlementType == 'Refund' || request.settlementType == 'Unapplied Funds');
+
             // 2b. Credit line item (negative amount = net registration / Opportunity.Amount)
-            if (oppAmount > 0) {
+            if (oppAmount > 0 && !willSettleWithRefundOrUnapplied) {
                 PricebookEntry creditPBE = originalProgramFeePBE;
                 if (creditPBE == null) {
-                    creditPBE = pbeByName.get('Cancellation Credit');
+                    creditPBE = pbeByName.get('Cancelation Credit');
                 }
                 if (creditPBE == null) {
                     creditPBE = pbeByName.get('ProgramFee');
@@ -1227,6 +1279,19 @@ public with sharing class TransferRegistrationController {
                     creditOLI.UnitPrice = -oppAmount;
                     creditOLI.Description = 'Cancellation Credit';
                     olisToInsert.add(creditOLI);
+                }
+            } else if (willSettleWithRefundOrUnapplied && cancellationFee > 0) {
+                // Offset just the fee portion that is being taken out of the existing payment, so the
+                // settlement line created below only needs to cover the remaining balance.
+                PricebookEntry feeCreditPBE = pbeByName.get('Cancelation Fee Payment Credit');
+                if (feeCreditPBE != null) {
+                    OpportunityLineItem feeCreditOLI = new OpportunityLineItem();
+                    feeCreditOLI.OpportunityId = originalOpp.Id;
+                    feeCreditOLI.PricebookEntryId = feeCreditPBE.Id;
+                    feeCreditOLI.Quantity = 1;
+                    feeCreditOLI.UnitPrice = -cancellationFee;
+                    feeCreditOLI.Description = 'Cancellation Fee Paid';
+                    olisToInsert.add(feeCreditOLI);
                 }
             }
 
@@ -1261,7 +1326,7 @@ public with sharing class TransferRegistrationController {
                     // Create refund line item
                     PricebookEntry refundPBE = originalProgramFeePBE;
                     if (refundPBE == null) {
-                        refundPBE = pbeByName.get('Cancellation Refund');
+                        refundPBE = pbeByName.get('Refund');
                     }
                     if (refundPBE == null) {
                         refundPBE = pbeByName.get('ProgramFee');
@@ -1276,20 +1341,30 @@ public with sharing class TransferRegistrationController {
                         insert refundOLI;
                     }
 
-                    // Create Task for refund processing
+                    // Create Task for refund processing.
+                    // This is a convenience reminder, not part of the financial transaction -- wrap it in
+                    // its own savepoint so a permission/sharing gap on the Payment record (e.g. missing
+                    // record-type visibility) can never roll back the cancellation itself.
                     if (!completedPayments.isEmpty()) {
-                        Task refundTask = new Task();
-                        refundTask.Subject = 'Process Refund of $' + String.valueOf(refundAmount);
-                        refundTask.Description = 'Please process the refund and update this task to complete.';
-                        refundTask.ActivityDate = Date.today();
-                        refundTask.OwnerId = UserInfo.getUserId();
-                        refundTask.Status = 'Not Started';
-                        refundTask.Type = 'Other';
-                        refundTask.WhatId = completedPayments[0].Id;
-                        insert refundTask;
+                        Savepoint taskSp = Database.setSavepoint();
+                        try {
+                            Task refundTask = new Task();
+                            refundTask.Subject = 'Process Refund of $' + String.valueOf(refundAmount);
+                            refundTask.Description = 'Please process the refund and update this task to complete.';
+                            refundTask.ActivityDate = Date.today();
+                            refundTask.OwnerId = UserInfo.getUserId();
+                            refundTask.Status = 'Not Started';
+                            refundTask.Type = 'Other';
+                            refundTask.WhatId = completedPayments[0].Id;
+                            insert refundTask;
 
-                        result.taskId = refundTask.Id;
-                        result.paymentId = completedPayments[0].Id;
+                            result.taskId = refundTask.Id;
+                            result.paymentId = completedPayments[0].Id;
+                        } catch (Exception taskEx) {
+                            Database.rollback(taskSp);
+                            result.paymentId = completedPayments[0].Id;
+                            result.errorMessage = 'Cancellation completed successfully, but the refund reminder task could not be created: ' + taskEx.getMessage();
+                        }
                     }
                     result.refundAmount = refundAmount;
 
@@ -1816,21 +1891,18 @@ public with sharing class TransferRegistrationController {
                     }
                 }
 
-                Decimal newOppTotal = 0;
-                if (!originalProgramFees.isEmpty()) {
-                    Decimal feeU = originalProgramFees[0].UnitPrice;
-                    newOppTotal += feeU != null ? feeU : 0;
-                }
-                if (request.applyDiscount && !originalDiscounts.isEmpty()) {
-                    Decimal discU = originalDiscounts[0].UnitPrice;
-                    newOppTotal += discU != null ? discU : 0;
+                Decimal substitutionNewOppNet = 0;
+                for (OpportunityLineItem oli : olisToInsert) {
+                    if (oli.OpportunityId == newOpp.Id && oli.UnitPrice != null) {
+                        substitutionNewOppNet += oli.UnitPrice;
+                    }
                 }
 
                 if (!paymentIdsToMove.isEmpty()) {
                     deferTransferPaymentUpdates(
                         paymentIdsToMove,
                         newOpp.Id,
-                        newOppTotal,
+                        substitutionNewOppNet,
                         originalOpp.Id,
                         originalOpp.Name,
                         request.substituteContactId,
@@ -1891,5 +1963,62 @@ public with sharing class TransferRegistrationController {
         }
 
         return result;
+    }
+
+    @TestVisible
+    private static PricebookEntry resolveProgramFeePbeForProduct(Id pricebook2Id, Id product2Id) {
+        if (pricebook2Id == null || product2Id == null) {
+            return null;
+        }
+        List<PricebookEntry> rows = [
+            SELECT Id, Product2Id, Product2.Name, Product2.Family, UnitPrice
+            FROM PricebookEntry
+            WHERE Pricebook2Id = :pricebook2Id
+              AND Product2Id = :product2Id
+              AND IsActive = true
+            LIMIT 1
+        ];
+        return rows.isEmpty() ? null : rows[0];
+    }
+
+    private static PricebookEntry resolveTransferCreditPbe(Map<String, PricebookEntry> pbeByName) {
+        if (pbeByName == null || pbeByName.isEmpty()) {
+            return null;
+        }
+        if (pbeByName.containsKey('Cancelation Credit')) {
+            return pbeByName.get('Cancelation Credit');
+        }
+        if (pbeByName.containsKey('Cancellation Credit')) {
+            return pbeByName.get('Cancellation Credit');
+        }
+        for (String productName : pbeByName.keySet()) {
+            if (String.isBlank(productName)) {
+                continue;
+            }
+            String lower = productName.toLowerCase();
+            if (lower.contains('program transfer') || lower.contains('transfer delta')) {
+                return pbeByName.get(productName);
+            }
+        }
+        return null;
+    }
+
+    private static String buildProgramTransferDeltaDescription(String fromProgramLabel, String toProgramLabel) {
+        String fromPart = String.isNotBlank(fromProgramLabel) ? fromProgramLabel.trim() : 'original program';
+        String toPart = String.isNotBlank(toProgramLabel) ? toProgramLabel.trim() : 'new program';
+        return 'Program Transfer Delta ' + fromPart + ' to ' + toPart;
+    }
+
+    private static Decimal sumOliUnitPrices(List<OpportunityLineItem> olis) {
+        Decimal total = 0;
+        if (olis == null) {
+            return total;
+        }
+        for (OpportunityLineItem oli : olis) {
+            if (oli != null && oli.UnitPrice != null) {
+                total += oli.UnitPrice;
+            }
+        }
+        return total;
     }
 }

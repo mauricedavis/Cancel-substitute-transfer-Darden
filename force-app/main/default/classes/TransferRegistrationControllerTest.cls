@@ -32,6 +32,17 @@ private class TransferRegistrationControllerTest {
 
     @TestSetup
     static void setupTestData() {
+        // Suppress SLX Attendee Sync and the Contact UTM Parameters flow for the duration of this
+        // test run. Both are real, unconditional-by-default production automations whose combined
+        // SOQL cost now exceeds the 100-query governor limit when triggered together (DARDENEXED-6).
+        // The bypass only takes effect because this org-default Automation_Bypass__c record is set;
+        // real user transactions never touch this setting and are completely unaffected.
+        upsert new Automation_Bypass__c(
+            SetupOwnerId = UserInfo.getOrganizationId(),
+            Bypass_SLX_Attendee_Sync__c = true,
+            Bypass_Contact_UTM_Parameters__c = true
+        );
+
         Account testAccount = new Account(Name = 'Test Corp');
         insert testAccount;
 
@@ -142,8 +153,88 @@ private class TransferRegistrationControllerTest {
             evt__Invitation_Status__c = 'Registered',
             Registration_Date__c      = Date.today().addDays(-30)
         );
+        // The automation this insert would otherwise trigger (SLX Attendee Sync -> Contact update ->
+        // "Contact: Update UTM Parameters for Non-MC Pages") is suppressed via the Automation_Bypass__c
+        // custom setting set in @TestSetup (DARDENEXED-6) -- no System.runAs isolation needed anymore,
+        // since the heavy cascade simply doesn't run during tests.
         insert att;
         return att.Id;
+    }
+
+    /**
+     * Cancellation settlement products -- match the org's real product names exactly (see
+     * DARDENEXED-4: the controller previously used 'Cancellation Fee'/'Cancellation Credit'/
+     * 'Cancellation Refund', none of which exist in prod; the org's actual products are
+     * 'Cancelation Fees', 'Cancelation Credit', 'Cancelation Fee Payment Credit', 'Refund', and
+     * 'Transfer to Unapplied Funds').
+     *
+     * Created directly in the calling test method rather than @TestSetup: production validation
+     * surfaced that these specific records, when seeded via @TestSetup, were not reliably visible
+     * to a later test method's queries in that org (sandbox never showed this). Creating them in
+     * the same transaction/method where they're queried sidesteps the issue and is the more
+     * standard Apex testing pattern regardless of the underlying platform behavior (DARDENEXED-6
+     * follow-up).
+     */
+    private static void insertCancellationProducts() {
+        Id stdPricebookId = Test.getStandardPricebookId();
+        Id eeRecordTypeId = Schema.SObjectType.Product2.getRecordTypeInfosByName()
+            .get('EE Programs').getRecordTypeId();
+
+        Product2 cancelFeeProduct        = new Product2(Name = 'Cancelation Fees',                Family = 'Change Fees', IsActive = true, RecordTypeId = eeRecordTypeId);
+        Product2 cancelCreditProduct     = new Product2(Name = 'Cancelation Credit',               Family = 'Credits',     IsActive = true, RecordTypeId = eeRecordTypeId);
+        Product2 cancelFeeCreditProduct  = new Product2(Name = 'Cancelation Fee Payment Credit',    Family = 'Credits',     IsActive = true, RecordTypeId = eeRecordTypeId);
+        Product2 refundProduct           = new Product2(Name = 'Refund',                           Family = 'Credits',     IsActive = true, RecordTypeId = eeRecordTypeId);
+        Product2 unappliedProduct        = new Product2(Name = 'Transfer to Unapplied Funds',       Family = 'Credits',     IsActive = true, RecordTypeId = eeRecordTypeId);
+        insert new List<Product2>{ cancelFeeProduct, cancelCreditProduct, cancelFeeCreditProduct, refundProduct, unappliedProduct };
+
+        PricebookEntry cancelFeePBE       = new PricebookEntry(Pricebook2Id = stdPricebookId, Product2Id = cancelFeeProduct.Id,       UnitPrice = 1, IsActive = true);
+        PricebookEntry cancelCreditPBE    = new PricebookEntry(Pricebook2Id = stdPricebookId, Product2Id = cancelCreditProduct.Id,    UnitPrice = 1, IsActive = true);
+        PricebookEntry cancelFeeCreditPBE = new PricebookEntry(Pricebook2Id = stdPricebookId, Product2Id = cancelFeeCreditProduct.Id, UnitPrice = 1, IsActive = true);
+        PricebookEntry refundPBE          = new PricebookEntry(Pricebook2Id = stdPricebookId, Product2Id = refundProduct.Id,          UnitPrice = 1, IsActive = true);
+        PricebookEntry unappliedPBE       = new PricebookEntry(Pricebook2Id = stdPricebookId, Product2Id = unappliedProduct.Id,       UnitPrice = 1, IsActive = true);
+        insert new List<PricebookEntry>{ cancelFeePBE, cancelCreditPBE, cancelFeeCreditPBE, refundPBE, unappliedPBE };
+    }
+
+    /**
+     * Transfer catalog: Credits product for original-opp transfer line, LEAD program-fee product +
+     * EE Program links so different-program transfers resolve the correct PricebookEntry.
+     */
+    private static void insertTransferCatalog() {
+        insertCancellationProducts();
+
+        Id stdPricebookId = Test.getStandardPricebookId();
+        Id eeRecordTypeId = Schema.SObjectType.Product2.getRecordTypeInfosByName()
+            .get('EE Programs').getRecordTypeId();
+
+        Product2 leadFeeProduct = new Product2(
+            Name = 'LEAD Program Fee',
+            Family = 'Program Fee',
+            IsActive = true,
+            RecordTypeId = eeRecordTypeId
+        );
+        insert leadFeeProduct;
+        insert new PricebookEntry(
+            Pricebook2Id = stdPricebookId,
+            Product2Id = leadFeeProduct.Id,
+            UnitPrice = 12500,
+            IsActive = true
+        );
+
+        if (!Schema.sObjectType.EE_Program__c.isCreateable()) {
+            return;
+        }
+
+        Product2 wilProduct = [SELECT Id FROM Product2 WHERE Name = 'WIL Program Fee' LIMIT 1];
+
+        EE_Program__c eeWil = new EE_Program__c(Name = 'WIL EE Test', Product__c = wilProduct.Id);
+        EE_Program__c eeLead = new EE_Program__c(Name = 'LEAD EE Test', Product__c = leadFeeProduct.Id);
+        insert new List<EE_Program__c>{ eeWil, eeLead };
+
+        evt__Special_Event__c wilEvent = [SELECT Id FROM evt__Special_Event__c WHERE Name = 'WIL 2026' LIMIT 1];
+        wilEvent.EE_Program__c = eeWil.Id;
+        evt__Special_Event__c leadEvent = [SELECT Id FROM evt__Special_Event__c WHERE Name = 'LEAD 2026' LIMIT 1];
+        leadEvent.EE_Program__c = eeLead.Id;
+        update new List<evt__Special_Event__c>{ wilEvent, leadEvent };
     }
 
     /**
@@ -220,6 +311,7 @@ private class TransferRegistrationControllerTest {
     @IsTest
     static void testExecuteTransferDifferentProgramWithFee() {
         bypassAllDlrsRollups();
+        insertTransferCatalog();
 
         TestContext ctx = loadContext();     // ~4 SOQL
         Id attId = insertAttendee(ctx);      // ~80 SOQL (pre-test budget)
@@ -247,6 +339,7 @@ private class TransferRegistrationControllerTest {
     @IsTest
     static void testExecuteTransferSameProgramNoFee() {
         bypassAllDlrsRollups();
+        insertTransferCatalog();
 
         TestContext ctx = loadContext();
         Id attId = insertAttendee(ctx);
@@ -273,6 +366,7 @@ private class TransferRegistrationControllerTest {
     @IsTest
     static void testExecuteTransferWithRefund() {
         bypassAllDlrsRollups();
+        insertTransferCatalog();
 
         TestContext ctx = loadContext();
         Id attId = insertAttendee(ctx);
@@ -356,6 +450,7 @@ private class TransferRegistrationControllerTest {
     @IsTest
     static void testExecuteCancellationWithRefund() {
         bypassAllDlrsRollups();
+        insertCancellationProducts();
 
         TestContext ctx = loadContext();
         Id attId = insertAttendee(ctx);
@@ -473,6 +568,169 @@ private class TransferRegistrationControllerTest {
         );
     }
 
+    /**
+     * DARDENEXED-4 regression test: when a Refund settlement follows a cancellation fee, the final
+     * Opportunity.Amount must equal exactly the fee — not fee minus Amount (the double-counted bug
+     * that put Rose Lindsey's opportunity at -$3,250 instead of $1,000).
+     */
+    @IsTest
+    static void testExecuteCancellation_RefundSettlement_AmountEqualsFee() {
+        bypassAllDlrsRollups();
+        insertCancellationProducts();
+
+        TestContext ctx = loadContext();
+        Id attId = insertAttendee(ctx);
+
+        Decimal originalAmount = 5250;
+        Decimal fee = 1000;
+
+        Opportunity oppToUpdate = [
+            SELECT Id, Amount, Payment_Status__c
+            FROM Opportunity
+            WHERE Id = :ctx.originalOppId
+            LIMIT 1
+        ];
+        oppToUpdate.Amount = originalAmount;
+        oppToUpdate.Payment_Status__c = 'Paid';
+        update oppToUpdate;
+
+        insert new pymt__PaymentX__c(
+            pymt__Opportunity__c = ctx.originalOppId,
+            pymt__Amount__c = originalAmount,
+            pymt__Status__c = 'Completed',
+            pymt__Date__c = Date.today().addDays(-5)
+        );
+
+        // Some org automation (e.g. a Payment-triggered Opportunity rollup) can recalculate
+        // Opportunity.Amount back to the sum of its OpportunityLineItems after the Payment insert
+        // above, overriding the value we set manually. Query what's actually active immediately
+        // before calling executeCancellation, same pattern as
+        // testExecuteCancellation_NetAmountUsesOriginalProgramFeePbe, so this assertion reflects
+        // reality rather than an assumption about which value survived.
+        Decimal amtAtRun = [SELECT Amount FROM Opportunity WHERE Id = :ctx.originalOppId LIMIT 1].Amount;
+
+        TransferRegistrationController.CancellationRequest request =
+            new TransferRegistrationController.CancellationRequest();
+        request.attendeeId = attId;
+        request.originalOppId = ctx.originalOppId;
+        request.applyCancellationFee = true;
+        request.cancellationFeeAmount = fee;
+        request.settlementType = 'Refund';
+        request.cancelComments = 'Unit test refund settlement amount math';
+        request.reasonLost = TransferRegistrationController.sampleReasonLostValueForTests();
+
+        Test.startTest();
+        TransferRegistrationController.CancellationResult result =
+            TransferRegistrationController.executeCancellation(request);
+        Test.stopTest();
+
+        System.assertEquals(true, result.success, 'Cancellation should succeed: ' + result.errorMessage);
+        System.assertEquals(amtAtRun - fee, result.refundAmount, 'Refund should equal Amount minus fee');
+
+        Opportunity finalOpp = [SELECT Amount FROM Opportunity WHERE Id = :ctx.originalOppId LIMIT 1];
+        System.assertEquals(fee, finalOpp.Amount, 'Opportunity.Amount after a Refund settlement must equal exactly the cancellation fee, not fee minus Amount');
+    }
+
+    /**
+     * Same regression as above, for the Unapplied Funds settlement path.
+     */
+    @IsTest
+    static void testExecuteCancellation_UnappliedFundsSettlement_AmountEqualsFee() {
+        bypassAllDlrsRollups();
+        insertCancellationProducts();
+
+        TestContext ctx = loadContext();
+        Id attId = insertAttendee(ctx);
+
+        Decimal originalAmount = 5250;
+        Decimal fee = 1000;
+
+        Opportunity oppToUpdate = [
+            SELECT Id, Amount, Payment_Status__c
+            FROM Opportunity
+            WHERE Id = :ctx.originalOppId
+            LIMIT 1
+        ];
+        oppToUpdate.Amount = originalAmount;
+        oppToUpdate.Payment_Status__c = 'Paid';
+        update oppToUpdate;
+
+        insert new pymt__PaymentX__c(
+            pymt__Opportunity__c = ctx.originalOppId,
+            pymt__Amount__c = originalAmount,
+            pymt__Status__c = 'Completed',
+            pymt__Date__c = Date.today().addDays(-5)
+        );
+
+        TransferRegistrationController.CancellationRequest request =
+            new TransferRegistrationController.CancellationRequest();
+        request.attendeeId = attId;
+        request.originalOppId = ctx.originalOppId;
+        request.applyCancellationFee = true;
+        request.cancellationFeeAmount = fee;
+        request.settlementType = 'Unapplied Funds';
+        request.cancelComments = 'Unit test unapplied funds settlement amount math';
+        request.reasonLost = TransferRegistrationController.sampleReasonLostValueForTests();
+
+        Test.startTest();
+        TransferRegistrationController.CancellationResult result =
+            TransferRegistrationController.executeCancellation(request);
+        Test.stopTest();
+
+        System.assertEquals(true, result.success, 'Cancellation should succeed: ' + result.errorMessage);
+        System.assertNotEquals(null, result.unappliedFundsId, 'Unapplied Funds record should be created');
+
+        Opportunity finalOpp = [SELECT Amount FROM Opportunity WHERE Id = :ctx.originalOppId LIMIT 1];
+        System.assertEquals(fee, finalOpp.Amount, 'Opportunity.Amount after an Unapplied Funds settlement must equal exactly the cancellation fee, not fee minus Amount');
+    }
+
+    /**
+     * Missing 'Cancelation Fees' product must fail loudly rather than silently posting the fee
+     * against whatever Program Fee product happens to be returned first.
+     */
+    @IsTest
+    static void testExecuteCancellation_MissingCancelFeeProduct_Throws() {
+        bypassAllDlrsRollups();
+        insertCancellationProducts();
+
+        // Deactivate the Cancelation Fees PBE so the lookup misses, simulating the misconfigured-org case.
+        PricebookEntry cancelFeePbeToDeactivate = [
+            SELECT Id FROM PricebookEntry WHERE Product2.Name = 'Cancelation Fees' LIMIT 1
+        ];
+        update new PricebookEntry(Id = cancelFeePbeToDeactivate.Id, IsActive = false);
+
+        TestContext ctx = loadContext();
+        Id attId = insertAttendee(ctx);
+
+        Opportunity oppToUpdate = [
+            SELECT Id, Amount, Payment_Status__c
+            FROM Opportunity
+            WHERE Id = :ctx.originalOppId
+            LIMIT 1
+        ];
+        oppToUpdate.Amount = 9950;
+        oppToUpdate.Payment_Status__c = 'Not Paid';
+        update oppToUpdate;
+
+        TransferRegistrationController.CancellationRequest request =
+            new TransferRegistrationController.CancellationRequest();
+        request.attendeeId = attId;
+        request.originalOppId = ctx.originalOppId;
+        request.applyCancellationFee = true;
+        request.cancellationFeeAmount = 500;
+        request.settlementType = null;
+        request.cancelComments = 'Unit test missing cancel fee product';
+        request.reasonLost = TransferRegistrationController.sampleReasonLostValueForTests();
+
+        Test.startTest();
+        TransferRegistrationController.CancellationResult result =
+            TransferRegistrationController.executeCancellation(request);
+        Test.stopTest();
+
+        System.assertEquals(false, result.success, 'Should fail loudly when Cancelation Fees product is unavailable');
+        System.assert(result.errorMessage.contains('Cancelation Fees'), 'Error should name the missing product: ' + result.errorMessage);
+    }
+
     @IsTest
     static void testExecuteSubstitutionBasic() {
         bypassAllDlrsRollups();
@@ -562,6 +820,7 @@ private class TransferRegistrationControllerTest {
     @IsTest
     static void testExecuteTransferCreditNetsOriginalDiscount() {
         bypassAllDlrsRollups();
+        insertTransferCatalog();
 
         TestContext ctx = loadContext();
         Id attId = insertAttendee(ctx);
@@ -601,15 +860,135 @@ private class TransferRegistrationControllerTest {
         String err = result.errorMessage == null ? '' : result.errorMessage;
         System.assertEquals(true, result.success, 'Transfer should succeed: ' + err);
 
+        PricebookEntry transferCreditPbe = [
+            SELECT Id FROM PricebookEntry WHERE Product2.Name = 'Cancelation Credit' LIMIT 1
+        ];
+
         OpportunityLineItem creditLine = [
-            SELECT UnitPrice, Internal_Comments__c, PricebookEntryId
+            SELECT UnitPrice, Description, PricebookEntryId, PricebookEntry.Product2.Family
             FROM OpportunityLineItem
             WHERE OpportunityId = :ctx.originalOppId
               AND Reverse_Product_Line_Item__c = true
-              AND Internal_Comments__c = 'Transfer credit - offsets net original registration (program fee less discounts)'
             LIMIT 1
         ];
         System.assertEquals(-expectedNet, creditLine.UnitPrice, 'Credit should be negative net registration, not negative gross fee');
+        System.assertEquals(transferCreditPbe.Id, creditLine.PricebookEntryId, 'Transfer credit should use Credits-family PBE');
+        System.assert(creditLine.Description != null && creditLine.Description.startsWith('Program Transfer Delta'),
+            'Transfer credit should have Program Transfer Delta description');
+    }
+
+    /**
+     * Partial payment: moved open balance payment should equal new net registration minus completed paid.
+     */
+    @IsTest
+    static void testExecuteTransfer_PartialPayment_RebalancesUnpaidAmount() {
+        bypassAllDlrsRollups();
+        insertTransferCatalog();
+
+        TestContext ctx = loadContext();
+        Id attId = insertAttendee(ctx);
+
+        Decimal completedPaid = 2400;
+        Decimal newFee = 7500;
+        Decimal discountAmt = 1500;
+        Decimal expectedNet = newFee - discountAmt;
+        Decimal expectedOpen = expectedNet - completedPaid;
+
+        Opportunity oppToUpdate = [
+            SELECT Id, Total_Paid__c, Payment_Status__c
+            FROM Opportunity
+            WHERE Id = :ctx.originalOppId
+            LIMIT 1
+        ];
+        oppToUpdate.Total_Paid__c = completedPaid;
+        oppToUpdate.Payment_Status__c = 'Partial Payment';
+        update oppToUpdate;
+
+        insert new pymt__PaymentX__c(
+            pymt__Opportunity__c = ctx.originalOppId,
+            pymt__Amount__c = completedPaid,
+            pymt__Status__c = 'Completed',
+            pymt__Date__c = Date.today().addDays(-10)
+        );
+        insert new pymt__PaymentX__c(
+            pymt__Opportunity__c = ctx.originalOppId,
+            pymt__Amount__c = 9000,
+            pymt__Status__c = 'In Process',
+            pymt__Date__c = Date.today().addDays(30)
+        );
+
+        TransferRegistrationController.TransferRequest request = new TransferRegistrationController.TransferRequest();
+        request.attendeeId = attId;
+        request.originalOppId = ctx.originalOppId;
+        request.newSpecialEventId = ctx.newProgramId;
+        request.applyTransferFee = false;
+        request.settlementType = '';
+        request.applyDiscount = true;
+        request.discountCode = 'Early Bird Discount';
+        request.discountAmount = discountAmt;
+        request.sameProgramTransfer = false;
+        request.newProgramFeeAmount = newFee;
+        request.regChangeComments = 'Partial payment rebalance test';
+
+        Test.startTest();
+        TransferRegistrationController.TransferResult result =
+            TransferRegistrationController.executeTransfer(request);
+        Test.stopTest();
+
+        System.assertEquals(true, result.success, 'Transfer should succeed: ' + result.errorMessage);
+
+        pymt__PaymentX__c openPayment = [
+            SELECT pymt__Amount__c
+            FROM pymt__PaymentX__c
+            WHERE pymt__Opportunity__c = :result.newOpportunityId
+              AND pymt__Status__c != 'Completed'
+            LIMIT 1
+        ];
+        System.assertEquals(
+            expectedOpen,
+            openPayment.pymt__Amount__c,
+            'Open payment should be new net registration minus completed paid'
+        );
+    }
+
+    @IsTest
+    static void testExecuteTransfer_NewOppUsesTargetProgramFeePbe() {
+        bypassAllDlrsRollups();
+        insertTransferCatalog();
+
+        TestContext ctx = loadContext();
+        Id attId = insertAttendee(ctx);
+
+        TransferRegistrationController.TransferRequest request = new TransferRegistrationController.TransferRequest();
+        request.attendeeId = attId;
+        request.originalOppId = ctx.originalOppId;
+        request.newSpecialEventId = ctx.newProgramId;
+        request.applyTransferFee = false;
+        request.settlementType = '';
+        request.applyDiscount = false;
+        request.sameProgramTransfer = false;
+        request.newProgramFeeAmount = 12500;
+        request.regChangeComments = 'New opp PBE test';
+
+        Test.startTest();
+        TransferRegistrationController.TransferResult result =
+            TransferRegistrationController.executeTransfer(request);
+        Test.stopTest();
+
+        System.assertEquals(true, result.success, 'Transfer should succeed: ' + result.errorMessage);
+
+        PricebookEntry leadPbe = [
+            SELECT Id FROM PricebookEntry WHERE Product2.Name = 'LEAD Program Fee' LIMIT 1
+        ];
+        OpportunityLineItem feeLine = [
+            SELECT PricebookEntryId, Description
+            FROM OpportunityLineItem
+            WHERE OpportunityId = :result.newOpportunityId
+              AND Product_Family__c = 'Program Fee'
+            LIMIT 1
+        ];
+        System.assertEquals(leadPbe.Id, feeLine.PricebookEntryId, 'New opp fee line should use target program product');
+        System.assertEquals('LEAD 2026', feeLine.Description, 'Program fee line should have target program description');
     }
 
     /**
@@ -618,6 +997,7 @@ private class TransferRegistrationControllerTest {
     @IsTest
     static void testExecuteTransferWithDiscountCode() {
         bypassAllDlrsRollups();
+        insertTransferCatalog();
 
         TestContext ctx = loadContext();
         Id attId = insertAttendee(ctx);
